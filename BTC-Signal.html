@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC Signal Assistant</title>
+<style>
+  :root { --bg:#0f1720; --card:#18222e; --line:#263445; --fg:#e7edf3; --mute:#8fa1b3; --green:#2ebd85; --red:#f6465d; --amber:#f0b90b; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:16px; }
+  main { max-width:560px; margin:0 auto; display:grid; gap:14px; }
+  h1 { font-size:20px; margin:4px 0 0; }
+  .sub { color:var(--mute); font-size:13px; margin:0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .row { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+  label { display:block; font-size:12px; color:var(--mute); margin-bottom:4px; }
+  input { width:100%; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:9px; font-size:15px; }
+  button { width:100%; background:var(--amber); color:#111; border:0; border-radius:10px; padding:13px; font-size:16px; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.6; }
+  .sig { font-size:30px; font-weight:800; margin:0 0 4px; }
+  .long { color:var(--green); } .short { color:var(--red); } .none { color:var(--amber); }
+  table { width:100%; border-collapse:collapse; }
+  td { padding:7px 0; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
+  td:last-child { text-align:right; font-weight:600; }
+  tr:last-child td { border-bottom:0; }
+  ul { margin:6px 0 0; padding-left:18px; color:var(--mute); font-size:13px; }
+  .warn { font-size:12px; color:var(--mute); }
+  .err { color:var(--red); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>BTC Signal Assistant</h1>
+    <p class="sub">BTCUSDT perpetual. Gives a signal only. It does not place orders.</p>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div><label for="bal">Balance (USDT)</label><input id="bal" type="number" inputmode="decimal" value="100" min="1"></div>
+      <div><label for="risk">Risk per trade (%)</label><input id="risk" type="number" inputmode="decimal" value="1" min="0.1" step="0.1"></div>
+      <div><label for="lev">Max leverage (x)</label><input id="lev" type="number" inputmode="numeric" value="5" min="1" max="20"></div>
+    </div>
+  </div>
+
+  <button id="go">Analyse now</button>
+  <div id="status" class="warn" aria-live="polite"></div>
+
+  <div id="result" class="card" hidden>
+    <p id="sig" class="sig"></p>
+    <p id="why" class="sub"></p>
+    <table id="tbl"></table>
+  </div>
+
+  <div id="mkt" class="card" hidden>
+    <table id="mtbl"></table>
+    <div id="newsBox" hidden><p class="sub" style="margin-top:10px">Headlines that moved the score</p><ul id="news"></ul></div>
+  </div>
+
+  <p class="warn">No tool can predict the market. These are rule-based signals and you can lose money. Always set the stop-loss. Test with a very small size first. Prices and times are for your device's local time.</p>
+</main>
+
+<script>
+(function () {
+  var BULL = ["etf inflow","approve","rate cut","rally","surge","record","adoption","buy","bullish","stimulus","easing","inflows","rebound","gains"];
+  var BEAR = ["hack","ban","lawsuit","sec sues","rate hike","crash","plunge","selloff","sell-off","bearish","outflow","liquidat","recession","war","tariff","inflation rises","fraud","bankrupt","fall","drops"];
+  var FEEDS = ["https://www.coindesk.com/arc/outboundfeeds/rss/","https://cointelegraph.com/rss","https://feeds.bbci.co.uk/news/business/rss.xml"];
+  var $ = function (id) { return document.getElementById(id); };
+
+  try {
+    var saved = JSON.parse(localStorage.getItem("btcSignalSettings") || "{}");
+    if (saved.bal) $("bal").value = saved.bal;
+    if (saved.risk) $("risk").value = saved.risk;
+    if (saved.lev) $("lev").value = saved.lev;
+  } catch (e) {}
+
+  function fetchJson(url, ms) {
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, ms || 12000);
+    return fetch(url, { signal: ctl.signal }).then(function (r) {
+      clearTimeout(t);
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+
+  function klines(interval) {
+    var urls = [
+      "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=" + interval + "&limit=200",
+      "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=" + interval + "&limit=200"
+    ];
+    return fetchJson(urls[0]).catch(function () { return fetchJson(urls[1]); }).then(function (d) {
+      return d.map(function (k) { return { h:+k[2], l:+k[3], c:+k[4], close:+k[6] }; });
+    });
+  }
+
+  function ema(v, n) { var k = 2 / (n + 1), e = v[0]; for (var i = 1; i < v.length; i++) e = v[i] * k + e * (1 - k); return e; }
+  function rsi(c, n) {
+    var g = 0, l = 0;
+    for (var i = c.length - n; i < c.length; i++) { var d = c[i] - c[i - 1]; if (d > 0) g += d; else l -= d; }
+    return l === 0 ? 100 : 100 - 100 / (1 + g / l);
+  }
+  function atr(k, n) {
+    var tr = [];
+    for (var i = 1; i < k.length; i++) tr.push(Math.max(k[i].h - k[i].l, Math.abs(k[i].h - k[i-1].c), Math.abs(k[i].l - k[i-1].c)));
+    var s = tr.slice(-n), sum = 0; s.forEach(function (x) { sum += x; }); return sum / n;
+  }
+  function has(t, w) { return new RegExp("\\b" + w.replace(/[-]/g, "\\-")).test(t); }
+
+  function news() {
+    var score = 0, heads = [];
+    return Promise.all(FEEDS.map(function (f) {
+      return fetchJson("https://api.rss2json.com/v1/api.json?rss_url=" + encodeURIComponent(f), 10000)
+        .then(function (d) { return d.items || []; }).catch(function () { return []; });
+    })).then(function (all) {
+      var count = 0;
+      all.forEach(function (items) {
+        items.forEach(function (it) {
+          var t = (it.title || "").toLowerCase(), s = 0;
+          BULL.forEach(function (w) { if (has(t, w)) s++; });
+          BEAR.forEach(function (w) { if (has(t, w)) s--; });
+          count++;
+          if (s) { score += s; heads.push({ s: s, t: (it.title || "").slice(0, 100) }); }
+        });
+      });
+      heads.sort(function (a, b) { return Math.abs(b.s) - Math.abs(a.s); });
+      return { score: score, heads: heads.slice(0, 4), count: count };
+    });
+  }
+
+  function money(x, d) { return x.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }); }
+  function addRow(tbl, a, b) {
+    var tr = document.createElement("tr"), td1 = document.createElement("td"), td2 = document.createElement("td");
+    td1.textContent = a; td2.textContent = b; tr.appendChild(td1); tr.appendChild(td2); tbl.appendChild(tr);
+  }
+
+  function run() {
+    var bal = parseFloat($("bal").value), risk = parseFloat($("risk").value), maxLev = parseFloat($("lev").value);
+    if (!(bal > 0) || !(risk > 0) || !(maxLev >= 1)) { $("status").className = "warn err"; $("status").textContent = "Check your balance, risk and leverage numbers."; return; }
+    try { localStorage.setItem("btcSignalSettings", JSON.stringify({ bal: bal, risk: risk, lev: maxLev })); } catch (e) {}
+    $("go").disabled = true; $("status").className = "warn"; $("status").textContent = "Loading live Binance data and news...";
+
+    Promise.all([klines("1h"), klines("4h"), news()]).then(function (r) {
+      var k1 = r[0], k4 = r[1], nw = r[2];
+      var price = k1[k1.length - 1].c;
+      var closed1 = k1.slice(0, -1), closed4 = k4.slice(0, -1);
+      var c1 = closed1.map(function (x) { return x.c; }), c4 = closed4.map(function (x) { return x.c; });
+      var a = atr(closed1, 14), rs = rsi(c1, 14);
+      var t1 = ema(c1, 20) > ema(c1, 50) ? 1 : -1, t4 = ema(c4, 20) > ema(c4, 50) ? 1 : -1;
+
+      var score = 2 * t4 + t1;
+      score += rs < 35 ? 1 : rs > 65 ? -1 : 0;
+      score += nw.score >= 3 ? 1 : nw.score <= -3 ? -1 : 0;
+
+      var m = $("mtbl"); m.textContent = "";
+      addRow(m, "BTC price", money(price, 1));
+      addRow(m, "4h trend", t4 > 0 ? "UP" : "DOWN");
+      addRow(m, "1h trend", t1 > 0 ? "UP" : "DOWN");
+      addRow(m, "RSI (1h)", rs.toFixed(0));
+      addRow(m, "Volatility (ATR 1h)", money(a, 0));
+      addRow(m, "News score", (nw.score > 0 ? "+" : "") + nw.score + (nw.count ? "" : " (news unavailable)"));
+      addRow(m, "Total score (-4 to +4)", (score > 0 ? "+" : "") + score);
+      var ul = $("news"); ul.textContent = "";
+      nw.heads.forEach(function (h) { var li = document.createElement("li"); li.textContent = (h.s > 0 ? "[+" : "[") + h.s + "] " + h.t; ul.appendChild(li); });
+      $("newsBox").hidden = nw.heads.length === 0; $("mkt").hidden = false;
+
+      var sig = $("sig"), tbl = $("tbl"); tbl.textContent = "";
+      if (Math.abs(score) < 3) {
+        sig.textContent = "NO TRADE"; sig.className = "sig none";
+        $("why").textContent = "Conditions are not strong enough. Wait and check again in an hour.";
+      } else {
+        var long = score > 0, sgn = long ? 1 : -1;
+        var stop = price - sgn * 1.5 * a, tp1 = price + sgn * 2.25 * a, tp2 = price + sgn * 4.5 * a;
+        var riskUsd = bal * risk / 100;
+        var qty = riskUsd / Math.abs(price - stop);
+        var maxQty = bal * maxLev / price;
+        var capped = qty > maxQty; if (capped) qty = maxQty;
+        var realRisk = qty * Math.abs(price - stop);
+        var lev = Math.max(1, Math.ceil(qty * price / bal));
+        var nxt = new Date(k1[k1.length - 1].close + 1000);
+        sig.textContent = long ? "LONG (Buy)" : "SHORT (Sell)"; sig.className = "sig " + (long ? "long" : "short");
+        $("why").textContent = "Wait for the 1h candle to close, and enter only if it closed in this direction.";
+        addRow(tbl, "Enter after", nxt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " (your time)");
+        addRow(tbl, "Entry (limit)", money(price, 1));
+        addRow(tbl, "Stop-loss", money(stop, 1));
+        addRow(tbl, "Take-profit 1 (close half, move stop to entry)", money(tp1, 1));
+        addRow(tbl, "Take-profit 2", money(tp2, 1));
+        addRow(tbl, "Size (BTC)", qty.toFixed(4));
+        addRow(tbl, "Leverage", "about " + lev + "x (isolated margin)");
+        addRow(tbl, "Money at risk if stopped", money(realRisk, 2) + " USDT");
+        if (capped) addRow(tbl, "Note", "Size cut to fit your max leverage");
+        addRow(tbl, "Cancel if", "price moves over " + money(a * 0.5, 0) + " away before entry");
+      }
+      $("result").hidden = false;
+      $("status").textContent = "Updated " + new Date().toLocaleTimeString();
+    }).catch(function (e) {
+      $("status").className = "warn err";
+      $("status").textContent = "Could not load Binance data (" + (e && e.message ? e.message : "network error") + "). Check your internet connection or turn off a VPN, then try again.";
+    }).then(function () { $("go").disabled = false; });
+  }
+  $("go").addEventListener("click", run);
+})();
+</script>
+</body>
+</html>
